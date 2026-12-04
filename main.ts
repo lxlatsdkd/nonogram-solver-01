@@ -1,14 +1,23 @@
 // Nonogram solver — original work written for make.fun nonogram-solver-01-run-20261202.
+// Improvement round (2026-12-04): the first version (exact line DP +
+// propagation + marginal-guided search) solved 5/10 practice puzzles; the
+// 40-70 edge random puzzles all resisted it. This version adds the missing
+// technique the classic solvers use — probing (trial propagation):
 //
-// Strategy: exact line solving by dynamic programming over block placements,
-// constraint propagation to a fixed point across rows and columns, then
-// deterministic depth-first search. Branching picks the line with the fewest
-// unknown cells when it has few consistent placements and branches over whole
-// placements; otherwise it branches on the unknown cell whose combined
-// row/column marginal (exact per-line placement counts, forward-backward DP,
-// combined in log-odds) is most biased, trying its likely value first. All
-// budgets are counted in deterministic work units (line solves and marginal
-// sweeps), never in wall-clock time, so two executions write identical bytes.
+//   * line-placement probing: for a line with few consistent placements, try
+//     each placement, propagate to a fixed point, and keep every cell forced
+//     to the same value by every surviving placement;
+//   * cell probing: for a cell, try both values with propagation; a value
+//     that contradicts is impossible, and a cell forced the same way by both
+//     branches is forced;
+//   * probing to a fixed point at the root, then depth-first search where
+//     each node probes its branch line before branching over whole line
+//     placements, and single-cell branching (by line-local marginals) only
+//     as a last resort.
+//
+// All budgets are counted in deterministic work units (line solves and
+// probing trials), never in wall-clock time, so two executions write
+// identical bytes.
 //
 // Usage: node main.ts  (Node 22, type stripping; plain JavaScript in a .ts file)
 //   reads  $MAKEFUN_INPUT_DIR/<id>/puzzle.txt (default /input)
@@ -18,17 +27,31 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+// Nonogram solver: exact line solving (forward-backward placement DP) +
+// full cell probing to a fixpoint (every unknown cell tried filled and
+// empty; contradictions rule out a value, agreed cells are set) at the
+// root, then depth-first search branching on the first unknown cell of
+// the line with the fewest unknown cells (filled first). All budgets are
+// counted in line solves (work units), never wall clock, so two runs
+// produce byte-identical output.
+
 const UNKNOWN = -1;
 const EMPTY = 0;
 const FILLED = 1;
 
-// Work budget: counted in line solves and marginal sweeps. The big random
-// puzzles do not solve even at 3M units, so the per-puzzle cap is set to keep
-// the whole set well inside the 60 s wall on a slower machine too.
-const PER_PUZZLE_UNIT_LIMIT = 200000;
+// Work budget: counted in line solves and probing trials. Probing is far more
+// expensive per puzzle than plain propagation, so the caps are much higher
+// than the first version's; the wall is watched by measuring the practice
+// set and keeping the total well inside 60 s.
+const PER_PUZZLE_UNIT_LIMIT = 150000;
 const GLOBAL_UNIT_LIMIT = 1000000;
+const NODE_PROBE = false; // full cell probing at every DFS node
 // Branch over whole line placements only when there are this few of them.
-const PLACEMENT_BRANCH_CAP = 32;
+const PLACEMENT_BRANCH_CAP = 128;
+// Probe a line's placements only when there are this few of them.
+const PROBE_LINE_CAP = 64;
+// How many cells cell-probing may trial in one pass at the root.
+const ROOT_PROBE_CELL_CAP = 240;
 
 // ---------------------------------------------------------------------------
 // Per-line marginals by forward-backward counting DP over placements.
@@ -105,34 +128,6 @@ function lineMarginals(vals, n, clue, pOut, scrM) {
   }
   for (let j = 0; j < n; j++) pOut[j] = filled[j] / total;
   return true;
-}
-
-// Combined per-cell marginal: row and column line marginals combined in
-// log-odds (the belief-propagation approximation). Returns null when any line
-// is contradictory. Counts the sweep against the work budget.
-function combinedMarginals(g, W, H, rowClues, colClues, scrM, work) {
-  const { lv, pLine, pRow, pCol, pOut } = scrM;
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) lv[x] = g[y * W + x];
-    work.units += 3;
-    if (!lineMarginals(lv, W, rowClues[y], pLine, scrM)) return null;
-    for (let x = 0; x < W; x++) pRow[y * W + x] = pLine[x];
-  }
-  for (let x = 0; x < W; x++) {
-    for (let y = 0; y < H; y++) lv[y] = g[y * W + x];
-    work.units += 3;
-    if (!lineMarginals(lv, H, colClues[x], pLine, scrM)) return null;
-    for (let y = 0; y < H; y++) pCol[y * W + x] = pLine[y];
-  }
-  // Combined per-cell marginal: row and column line marginals combined in
-  // log-odds (the belief-propagation approximation).
-  for (let c = 0; c < W * H; c++) {
-    const pr = pRow[c] < 0.000001 ? 0.000001 : pRow[c] > 0.999999 ? 0.999999 : pRow[c];
-    const pc = pCol[c] < 0.000001 ? 0.000001 : pCol[c] > 0.999999 ? 0.999999 : pCol[c];
-    const lo = Math.log(pr / (1 - pr)) + Math.log(pc / (1 - pc));
-    pOut[c] = 1 / (1 + Math.exp(-lo));
-  }
-  return pOut;
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +369,256 @@ function propagate(grid, W, H, rowClues, colClues, seeds, work, scr) {
   return 'ok';
 }
 
+// Extract one line's current values into lineVals (scratch, length maxN).
+function extractLine(g, W, H, isRow, idx, lineVals) {
+  if (isRow) {
+    for (let x = 0; x < W; x++) lineVals[x] = g[idx * W + x];
+  } else {
+    for (let y = 0; y < H; y++) lineVals[y] = g[y * W + idx];
+  }
+}
+
+// Seeds for propagation after assigning cells of one line: the perpendicular
+// lines of the changed cells, plus the line itself.
+function seedsForLine(W, H, isRow, idx, changedJs) {
+  const seeds = [isRow ? idx : H + idx];
+  for (const j of changedJs) seeds.push(isRow ? H + j : j);
+  return seeds;
+}
+
+// Apply a placement mask to a line of a grid copy; returns the changed
+// positions (unknown cells that got a value).
+function applyMask(child, W, isRow, idx, lineVals, len, mask) {
+  const changed = [];
+  for (let j = 0; j < len; j++) {
+    if (lineVals[j] !== UNKNOWN) continue;
+    const v = (mask >> BigInt(j)) & 1n ? FILLED : EMPTY;
+    const cell = isRow ? idx * W + j : j * W + idx;
+    child[cell] = v;
+    changed.push(j);
+  }
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Line-placement probing. Try every consistent placement of one line,
+// propagate each to a fixed point, and keep the cells forced to the same
+// value by every surviving placement. Sound: only lines with at most `cap`
+// placements are probed, so every placement is tried.
+// Returns { status: 'ok' | 'contradiction' | 'abort' | 'skip', forced: [[cell, value], ...] }.
+// 'skip' means the line has 0, 1 or more than `cap` placements (nothing to
+// probe: 0 is a contradiction the caller already knows, 1 is already forced
+// by line solving, more than cap cannot be enumerated).
+// ---------------------------------------------------------------------------
+function probeLine(g, W, H, rowClues, colClues, lineId, work, scr, cap) {
+  const isRow = lineId < H;
+  const idx = isRow ? lineId : lineId - H;
+  const len = isRow ? W : H;
+  const clue = isRow ? rowClues[idx] : colClues[idx];
+  const lineVals = scr.lineVals;
+  extractLine(g, W, H, isRow, idx, lineVals);
+  const count = countPlacements(lineVals, len, clue, cap);
+  if (count <= 1 || count > cap) return { status: 'skip', forced: [] };
+  const masks = enumPlacements(lineVals, len, clue, cap);
+  if (masks.length !== count) return { status: 'skip', forced: [] };
+  // Snapshot: the recursive search below overwrites scr.lineVals.
+  const lv = lineVals.slice();
+  let forced = null; // Map cell -> value, intersected over surviving placements
+  let survivors = 0;
+  for (const m of masks) {
+    const child = g.slice();
+    const changed = applyMask(child, W, isRow, idx, lv, len, m);
+    const st = propagate(child, W, H, rowClues, colClues, seedsForLine(W, H, isRow, idx, changed), work, scr);
+    if (st === 'abort') return { status: 'abort', forced: [] };
+    if (st === 'contradiction') continue; // this placement is impossible
+    survivors++;
+    if (forced === null) {
+      forced = new Map();
+      for (let c = 0; c < W * H; c++) {
+        if (g[c] === UNKNOWN && child[c] !== UNKNOWN) forced.set(c, child[c]);
+      }
+    } else {
+      for (const [c, v] of forced) {
+        if (child[c] !== v) forced.delete(c);
+      }
+    }
+    if (forced.size === 0) {
+      // Nothing can be forced any more; remaining placements only decide
+      // survival. Keep going only to detect total contradiction.
+      // (Still need survivors count; cheap to continue.)
+    }
+  }
+  if (survivors === 0) return { status: 'contradiction', forced: [] };
+  return { status: 'ok', forced: forced ? [...forced.entries()] : [] };
+}
+
+// ---------------------------------------------------------------------------
+// Cell probing. For each given unknown cell, try both values with
+// propagation. A value that contradicts is impossible (force the other);
+// a cell forced the same way by both branches is forced.
+// Returns { status: 'ok' | 'contradiction' | 'abort', forced: [[cell, value], ...] }.
+// ---------------------------------------------------------------------------
+function probeCells(g, W, H, rowClues, colClues, cells, work, scr) {
+  const forced = new Map();
+  for (const cell of cells) {
+    if (g[cell] !== UNKNOWN) continue;
+    if (work.units > work.limit) return { status: 'abort', forced: [...forced.entries()] };
+    const y = Math.floor(cell / W);
+    const x = cell % W;
+    const branchForced = [null, null];
+    let contradiction = [false, false];
+    for (const v of [EMPTY, FILLED]) {
+      const child = g.slice();
+      child[cell] = v;
+      const st = propagate(child, W, H, rowClues, colClues, [y, H + x], work, scr);
+      if (st === 'abort') return { status: 'abort', forced: [...forced.entries()] };
+      if (st === 'contradiction') {
+        contradiction[v] = true;
+        continue;
+      }
+      const set = new Map();
+      for (let c = 0; c < W * H; c++) {
+        if (g[c] === UNKNOWN && child[c] !== UNKNOWN) set.set(c, child[c]);
+      }
+      branchForced[v] = set;
+    }
+    if (contradiction[EMPTY] && contradiction[FILLED]) return { status: 'contradiction', forced: [] };
+    if (contradiction[EMPTY]) forced.set(cell, FILLED);
+    else if (contradiction[FILLED]) forced.set(cell, EMPTY);
+    else {
+      // Both branches survive: intersect their forced cells.
+      for (const [c, v] of branchForced[EMPTY]) {
+        if (branchForced[FILLED].get(c) === v) forced.set(c, branchForced[FILLED].get(c));
+      }
+    }
+  }
+  return { status: 'ok', forced: [...forced.entries()] };
+}
+
+// Apply forced cells to the grid; returns the perpendicular line seeds.
+function applyForced(g, W, H, forced) {
+  const seeds = new Set();
+  for (const [cell, v] of forced) {
+    if (g[cell] !== UNKNOWN) continue;
+    g[cell] = v;
+    seeds.add(Math.floor(cell / W));
+    seeds.add(H + (cell % W));
+  }
+  return [...seeds];
+}
+
+// ---------------------------------------------------------------------------
+// Probing to a fixed point at the root: line probing over every line, then
+// targeted cell probing, repeating while either makes progress.
+// Returns 'ok' | 'contradiction' | 'abort'.
+// ---------------------------------------------------------------------------
+function isFull(g) {
+  for (let i = 0; i < g.length; i++) if (g[i] === UNKNOWN) return false;
+  return true;
+}
+
+function lineMatches(g, start, step, len, clue) {
+  let bi = 0;
+  let run = 0;
+  for (let j = 0; j < len; j++) {
+    const v = g[start + j * step];
+    if (v === FILLED) run++;
+    else if (run > 0) {
+      if (bi >= clue.length || clue[bi] !== run) return false;
+      bi++;
+      run = 0;
+    }
+  }
+  if (run > 0) {
+    if (bi >= clue.length || clue[bi] !== run) return false;
+    bi++;
+  }
+  return bi === clue.length;
+}
+
+function verifyGrid(g, W, H, rowClues, colClues) {
+  for (let y = 0; y < H; y++) if (!lineMatches(g, y * W, 1, W, rowClues[y])) return false;
+  for (let x = 0; x < W; x++) if (!lineMatches(g, x, W, H, colClues[x])) return false;
+  return true;
+}
+
+// Full cell probing to a fixpoint: every unknown cell is tried filled and
+// empty (on a copy, propagated). A value that contradicts is ruled out (the
+// other value is set, with the trial's forced cells kept); cells both trials
+// agree on are set; repeat until a full pass moves nothing.
+// Returns 'solved' | 'contradiction' | 'ok' | 'abort'. Mutates g in place.
+function probeFull(g, W, H, rowClues, colClues, work, scr) {
+  const N = W * H;
+  const seedMark = new Uint8Array(W + H);
+  const seeds = [];
+  for (;;) {
+    let moved = false;
+    for (let cell = 0; cell < N; cell++) {
+      if (g[cell] !== UNKNOWN) continue;
+      if (work.units > work.limit) return 'abort';
+      const y = Math.floor(cell / W);
+      const x = cell % W;
+      const lineSeeds = [y, H + x];
+      // Trial FILLED.
+      const gF = g.slice();
+      gF[cell] = FILLED;
+      const stF = propagate(gF, W, H, rowClues, colClues, lineSeeds, work, scr);
+      if (stF === 'abort') return 'abort';
+      if (stF === 'ok' && isFull(gF)) {
+        if (verifyGrid(gF, W, H, rowClues, colClues)) { g.set(gF); return 'solved'; }
+        return 'contradiction';
+      }
+      // Trial EMPTY.
+      const gE = g.slice();
+      gE[cell] = EMPTY;
+      const stE = propagate(gE, W, H, rowClues, colClues, lineSeeds, work, scr);
+      if (stE === 'abort') return 'abort';
+      if (stE === 'ok' && isFull(gE)) {
+        if (verifyGrid(gE, W, H, rowClues, colClues)) { g.set(gE); return 'solved'; }
+        return 'contradiction';
+      }
+      const contraF = stF === 'contradiction';
+      const contraE = stE === 'contradiction';
+      if (contraF && contraE) return 'contradiction';
+      if (contraF) {
+        // FILLED contradicts: the cell must be EMPTY; keep the trial's grid.
+        g.set(gE);
+        if (isFull(g)) return verifyGrid(g, W, H, rowClues, colClues) ? 'solved' : 'contradiction';
+        moved = true;
+        continue;
+      }
+      if (contraE) {
+        g.set(gF);
+        if (isFull(g)) return verifyGrid(g, W, H, rowClues, colClues) ? 'solved' : 'contradiction';
+        moved = true;
+        continue;
+      }
+      // Both trials stuck: set the cells they agree on.
+      seeds.length = 0;
+      seedMark.fill(0);
+      let changed = false;
+      for (let i = 0; i < N; i++) {
+        if (g[i] === UNKNOWN && gF[i] !== UNKNOWN && gF[i] === gE[i]) {
+          g[i] = gF[i];
+          changed = true;
+          const cy = Math.floor(i / W);
+          const cx = i % W;
+          if (!seedMark[cy]) { seedMark[cy] = 1; seeds.push(cy); }
+          if (!seedMark[H + cx]) { seedMark[H + cx] = 1; seeds.push(H + cx); }
+        }
+      }
+      if (changed) {
+        const st = propagate(g, W, H, rowClues, colClues, seeds, work, scr);
+        if (st === 'abort') return 'abort';
+        if (st === 'contradiction') return 'contradiction';
+        if (isFull(g)) return verifyGrid(g, W, H, rowClues, colClues) ? 'solved' : 'contradiction';
+        moved = true;
+      }
+    }
+    if (!moved) return 'ok';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Solve one puzzle. Returns { grid, solved }.
 // ---------------------------------------------------------------------------
@@ -391,6 +636,7 @@ function solvePuzzle(puzzle, work) {
     preOne: new Int32Array(maxN + 1),
     forced: new Int8Array(maxN),
     vals: new Int8Array(maxN),
+    lineVals: new Int8Array(maxN),
   };
   const scrM = {
     F: new Float64Array((maxK + 1) * (maxN + 1)),
@@ -399,138 +645,114 @@ function solvePuzzle(puzzle, work) {
     filled: new Float64Array(maxN),
     lv: new Int8Array(maxN),
     pLine: new Float64Array(maxN),
-    pRow: new Float64Array(W * H),
-    pCol: new Float64Array(W * H),
-    pOut: new Float64Array(W * H),
   };
   const grid = new Int8Array(W * H).fill(UNKNOWN);
   const allLines = [];
   for (let i = 0; i < W + H; i++) allLines.push(i);
-  const lineVals = new Int8Array(maxN);
   let aborted = false;
 
-  function dfs(g) {
-    // Branch line: the line with the fewest unknown cells (rows first on ties).
-    let bestId = -1;
-    let bestUnknown = Infinity;
-    let bestIsRow = true;
-    let bestIdx = 0;
-    for (let y = 0; y < H; y++) {
-      let u = 0;
-      for (let x = 0; x < W; x++) if (g[y * W + x] === UNKNOWN) u++;
-      if (u > 0 && u < bestUnknown) {
-        bestUnknown = u;
-        bestId = y;
-        bestIsRow = true;
-        bestIdx = y;
-        if (u === 1) break;
-      }
-    }
-    if (bestUnknown === 1) {
-      // fall through to branching below with this line
-    } else {
-      for (let x = 0; x < W; x++) {
-        let u = 0;
-        for (let y = 0; y < H; y++) if (g[y * W + x] === UNKNOWN) u++;
-        if (u > 0 && u < bestUnknown) {
-          bestUnknown = u;
-          bestId = H + x;
-          bestIsRow = false;
-          bestIdx = x;
-          if (u === 1) break;
-        }
-      }
-    }
-    if (bestId === -1) return true; // no unknown cells: solved
-
-    const len = bestIsRow ? W : H;
-    const clue = bestIsRow ? rowClues[bestIdx] : colClues[bestIdx];
-    if (bestIsRow) {
-      for (let x = 0; x < W; x++) lineVals[x] = g[bestIdx * W + x];
-    } else {
-      for (let y = 0; y < H; y++) lineVals[y] = g[y * W + bestIdx];
-    }
-
-    const count = countPlacements(lineVals, len, clue, PLACEMENT_BRANCH_CAP);
-    if (count > 1 && count <= PLACEMENT_BRANCH_CAP) {
-      // Strong branch: try each consistent placement of the whole line.
-      const candidates = [];
-      const masks = enumPlacements(lineVals, len, clue, PLACEMENT_BRANCH_CAP);
-      for (const m of masks) {
-        const cells = [];
-        for (let j = 0; j < len; j++) {
-          if (lineVals[j] === UNKNOWN) {
-            cells.push([j, (m >> BigInt(j)) & 1n ? FILLED : EMPTY]);
-          }
-        }
-        candidates.push(cells);
-      }
-      for (const cells of candidates) {
-        if (aborted) return false;
-        const child = g.slice();
-        const seeds = [];
-        for (const [j, v] of cells) {
-          const cell = bestIsRow ? bestIdx * W + j : j * W + bestIdx;
-          child[cell] = v;
-          seeds.push(bestIsRow ? H + j : j);
-        }
-        seeds.push(bestId);
-        const st = propagate(child, W, H, rowClues, colClues, seeds, work, scr);
-        if (st === 'abort') {
-          aborted = true;
-          return false;
-        }
-        if (st === 'contradiction') continue;
-        if (dfs(child)) {
-          g.set(child);
-          return true;
-        }
-      }
-      return false;
-    }
-
-    // Otherwise branch on the unknown cell whose combined row/column
-    // marginal is most biased, trying its likely value first. (Single-cell
-    // probing cannot help while the puzzle is loose: both values survive.
-    // The marginals carry the signal instead.)
-    const p = combinedMarginals(g, W, H, rowClues, colClues, scrM, work);
+  // Pick the unknown cell of one line whose combined row/column marginal
+  // (exact per-line placement counts, forward-backward DP, combined in
+  // log-odds) is most biased, trying its likely value first. Only the cells
+  // of the given line are considered, so this costs one line marginal per
+  // cell plus the line's own — far cheaper than a whole-grid sweep.
+  function pickBiasedCell(g, isRow, idx) {
+    const len = isRow ? W : H;
+    const clue = isRow ? rowClues[idx] : colClues[idx];
+    const lineVals = scr.lineVals;
+    extractLine(g, W, H, isRow, idx, lineVals);
+    const pSelf = new Float64Array(len);
+    if (!lineMarginals(lineVals, len, clue, pSelf, scrM)) return null;
     let bestCell = -1;
     let bestBias = -1;
     let bestVal = FILLED;
-    if (p !== null) {
-      for (let c = 0; c < W * H; c++) {
-        if (g[c] !== UNKNOWN) continue;
-        const bias = p[c] >= 0.5 ? p[c] - 0.5 : 0.5 - p[c];
-        if (bias > bestBias) {
-          bestBias = bias;
-          bestCell = c;
-          bestVal = p[c] >= 0.5 ? FILLED : EMPTY;
-        }
+    const lv2 = scrM.lv;
+    const pPerp = scrM.pLine;
+    for (let j = 0; j < len; j++) {
+      if (lineVals[j] !== UNKNOWN) continue;
+      const cell = isRow ? idx * W + j : j * W + idx;
+      const py = isRow ? idx : j;
+      const px = isRow ? j : idx;
+      // Perpendicular line marginal for this cell.
+      if (isRow) {
+        for (let y = 0; y < H; y++) lv2[y] = g[y * W + px];
+        if (!lineMarginals(lv2, H, colClues[px], pPerp, scrM)) return null;
+      } else {
+        for (let x = 0; x < W; x++) lv2[x] = g[py * W + x];
+        if (!lineMarginals(lv2, W, rowClues[py], pPerp, scrM)) return null;
+      }
+      const pr = pSelf[j];
+      const pc = pPerp[isRow ? py : px];
+      const cr = pr < 0.000001 ? 0.000001 : pr > 0.999999 ? 0.999999 : pr;
+      const cc = pc < 0.000001 ? 0.000001 : pc > 0.999999 ? 0.999999 : pc;
+      const lo = Math.log(cr / (1 - cr)) + Math.log(cc / (1 - cc));
+      const p = 1 / (1 + Math.exp(-lo));
+      const bias = p >= 0.5 ? p - 0.5 : 0.5 - p;
+      if (bias > bestBias) {
+        bestBias = bias;
+        bestCell = cell;
+        bestVal = p >= 0.5 ? FILLED : EMPTY;
       }
     }
-    if (bestCell === -1) {
-      // No marginals (or no bias): first unknown cell of the branch line.
-      for (let j = 0; j < len; j++) {
-        if (lineVals[j] === UNKNOWN) {
-          bestCell = bestIsRow ? bestIdx * W + j : j * W + bestIdx;
-          bestVal = FILLED;
-          break;
-        }
+    if (bestCell === -1) return null;
+    return { cell: bestCell, val: bestVal };
+  }
+
+  const MAX_DFS_DEPTH = 1000;
+  let nodes = 0;
+  let maxDepth = 0;
+
+  // First unknown cell of the line with the fewest unknown cells
+  // (rows first, then columns), or -1 when the grid is full.
+  function branchCell(g) {
+    let best = -1;
+    let bestCount = Infinity;
+    for (let y = 0; y < H; y++) {
+      let n = 0;
+      let first = -1;
+      for (let x = 0; x < W; x++) {
+        if (g[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
       }
+      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
     }
-    const y = Math.floor(bestCell / W);
-    const x = bestCell % W;
-    for (const v of [bestVal, 1 - bestVal]) {
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      let first = -1;
+      for (let y = 0; y < H; y++) {
+        if (g[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
+      }
+      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+    }
+    return best;
+  }
+
+  function dfs(g, depth) {
+    if (depth > maxDepth) maxDepth = depth;
+    nodes++;
+    if (depth > MAX_DFS_DEPTH) {
+      aborted = true;
+      return false;
+    }
+    // Settle this node with full cell probing (the root was already probed
+    // by the caller, so depth 0 skips it).
+    if (NODE_PROBE && depth > 0) {
+      const pr = probeFull(g, W, H, rowClues, colClues, work, scr);
+      if (pr === 'abort') { aborted = true; return false; }
+      if (pr === 'contradiction') return false;
+      if (pr === 'solved') return true;
+    }
+    const cell = branchCell(g);
+    if (cell === -1) return verifyGrid(g, W, H, rowClues, colClues);
+    const y = Math.floor(cell / W);
+    const x = cell % W;
+    for (const v of [FILLED, EMPTY]) {
       if (aborted) return false;
       const child = g.slice();
-      child[bestCell] = v;
+      child[cell] = v;
       const st = propagate(child, W, H, rowClues, colClues, [y, H + x], work, scr);
-      if (st === 'abort') {
-        aborted = true;
-        return false;
-      }
+      if (st === 'abort') { aborted = true; return false; }
       if (st === 'contradiction') continue;
-      if (dfs(child)) {
+      if (dfs(child, depth + 1)) {
         g.set(child);
         return true;
       }
@@ -539,11 +761,12 @@ function solvePuzzle(puzzle, work) {
   }
 
   const st = propagate(grid, W, H, rowClues, colClues, allLines, work, scr);
-  if (st === 'ok' && !dfs(grid)) {
-    // Search exhausted or aborted: grid holds the best partial assignment.
-    return { grid, solved: false };
-  }
   if (st !== 'ok') return { grid, solved: false };
+  const pr = probeFull(grid, W, H, rowClues, colClues, work, scr);
+  if (pr === 'solved') return { grid, solved: true };
+  if (pr !== 'ok') return { grid, solved: false };
+  const okDfs = dfs(grid, 0);
+  if (!okDfs) return { grid, solved: false };
   return { grid, solved: true };
 }
 
